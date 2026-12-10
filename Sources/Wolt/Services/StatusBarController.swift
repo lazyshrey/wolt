@@ -28,6 +28,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         
         let contentView = PopoverContentView(powerService: powerService, settings: settings)
         let hostingController = NSHostingController(rootView: contentView)
+        hostingController.sizingOptions = [.preferredContentSize]
         popover.contentViewController = hostingController
     }
     

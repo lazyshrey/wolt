@@ -14,6 +14,7 @@ public final class PowerService: ObservableObject {
     public static let shared = PowerService()
     
     @Published public private(set) var telemetry: BatteryTelemetry = .placeholder
+    @Published public private(set) var ports: [TypeCPortInfo] = []
     @Published public private(set) var lastUpdated: Date = Date()
     @Published public private(set) var sampleTick: Int = 0
     @Published public private(set) var isWindowVisible: Bool = false
@@ -24,6 +25,9 @@ public final class PowerService: ObservableObject {
     private let telemetryQueue = DispatchQueue(label: "app.wolt.telemetry.queue", qos: .utility)
     private var timerSource: DispatchSourceTimer?
     private var runLoopSource: CFRunLoopSource?
+    private var ioNotifyPort: IONotificationPortRef?
+    private var ioIterators: [io_iterator_t] = []
+    private var debouncedPortRefreshItem: DispatchWorkItem?
     private var activityToken: NSObjectProtocol?
     
     // Cache last known system load to smooth instant unplug transitions
@@ -33,15 +37,16 @@ public final class PowerService: ObservableObject {
     nonisolated(unsafe) private static var prevCPUTicks: (UInt32, UInt32, UInt32, UInt32)? = nil
     
     public init() {
-        // Initial immediate sample
+        // Initial immediate sample (includes ports)
         refresh()
         checkPasswordlessConfig()
         
         // Start in relaxed background mode (10s interval)
         startMonitoring(intervalSeconds: 10.0)
         
-        // Register instant kernel-level notification for AC power connect/disconnect
+        // Register instant kernel-level notification for AC power connect/disconnect & USB-C hotplug
         setupHardwareNotification()
+        setupUSBPortNotifications()
         
         // Register system notification for Low Power Mode changes
         NotificationCenter.default.addObserver(
@@ -56,12 +61,19 @@ public final class PowerService: ObservableObject {
     }
     
     deinit {
+        debouncedPortRefreshItem?.cancel()
         if let timer = timerSource {
             timer.setEventHandler(handler: nil)
             timer.cancel()
         }
         if let source = runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        }
+        for iter in ioIterators {
+            IOObjectRelease(iter)
+        }
+        if let notifyPort = ioNotifyPort {
+            IONotificationPortDestroy(notifyPort)
         }
         if let token = activityToken {
             ProcessInfo.processInfo.endActivity(token)
@@ -194,6 +206,8 @@ public final class PowerService: ObservableObject {
     public func startMonitoring(intervalSeconds: Double = 10.0) {
         stopMonitoring()
         
+        let includePorts = isWindowVisible
+        let fallback = lastKnownSystemLoad
         let timer = DispatchSource.makeTimerSource(flags: .strict, queue: telemetryQueue)
         timer.schedule(
             deadline: .now() + intervalSeconds,
@@ -201,9 +215,9 @@ public final class PowerService: ObservableObject {
             leeway: .milliseconds(150)
         )
         timer.setEventHandler { [weak self] in
-            let sample = Self.sampleHardware(fallbackSystemLoad: 5.0)
+            let (sample, ports) = Self.sampleAll(fallbackSystemLoad: fallback, includePorts: includePorts)
             Task { @MainActor [weak self] in
-                self?.applySample(sample)
+                self?.applySample(sample, ports: ports)
             }
         }
         timer.resume()
@@ -222,27 +236,41 @@ public final class PowerService: ObservableObject {
     public func triggerImmediateRefresh() {
         let fallback = lastKnownSystemLoad
         telemetryQueue.async { [weak self] in
-            let sample = Self.sampleHardware(fallbackSystemLoad: fallback)
+            let (sample, ports) = Self.sampleAll(fallbackSystemLoad: fallback, includePorts: true)
             Task { @MainActor [weak self] in
-                self?.applySample(sample)
+                self?.applySample(sample, ports: ports)
             }
         }
     }
     
     /// Synchronously samples telemetry and updates published state immediately on MainActor
     public func refresh() {
-        let sample = Self.sampleHardware(fallbackSystemLoad: lastKnownSystemLoad)
-        self.applySample(sample)
+        let (sample, ports) = Self.sampleAll(fallbackSystemLoad: lastKnownSystemLoad, includePorts: true)
+        self.applySample(sample, ports: ports)
     }
     
-    private func applySample(_ sample: BatteryTelemetry) {
+    private func applySample(_ sample: BatteryTelemetry, ports: [TypeCPortInfo]? = nil) {
         if sample.systemLoadWatts > 0.5 {
             self.lastKnownSystemLoad = sample.systemLoadWatts
         }
         self.objectWillChange.send()
         self.telemetry = sample
+        if let ports = ports {
+            self.ports = ports
+        }
         self.lastUpdated = Date()
         self.sampleTick += 1
+    }
+    
+    /// Coalesces rapid IOKit hotplug notifications when the popover is open
+    public func scheduleDebouncedPortRefresh() {
+        guard isWindowVisible else { return }
+        debouncedPortRefreshItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.triggerImmediateRefresh()
+        }
+        debouncedPortRefreshItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: item)
     }
     
     /// Registers instant kernel-level callback from macOS IOPowerSources
@@ -260,6 +288,64 @@ public final class PowerService: ObservableObject {
             self.runLoopSource = source
             CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         }
+    }
+    
+    /// Registers zero-polling IOKit notifications for USB-C / USB device connect & disconnect
+    private func setupUSBPortNotifications() {
+        guard let notifyPort = IONotificationPortCreate(kIOMainPortDefault) else { return }
+        self.ioNotifyPort = notifyPort
+        if let rlSource = IONotificationPortGetRunLoopSource(notifyPort)?.takeUnretainedValue() {
+            CFRunLoopAddSource(CFRunLoopGetMain(), rlSource, .commonModes)
+        }
+        
+        let refcon = UnsafeMutableRawPointer(Unmanaged.passUnretained(self).toOpaque())
+        let callback: IOServiceMatchingCallback = { refcon, iterator in
+            while case let entry = IOIteratorNext(iterator), entry != 0 {
+                IOObjectRelease(entry)
+            }
+            guard let refcon = refcon else { return }
+            let service = Unmanaged<PowerService>.fromOpaque(refcon).takeUnretainedValue()
+            Task { @MainActor in
+                service.scheduleDebouncedPortRefresh()
+            }
+        }
+        
+        let classes = ["IOPortTransportStateCC", "IOUSBHostDevice"]
+        let notifTypes = [kIOMatchedNotification, kIOTerminatedNotification]
+        for cls in classes {
+            for notif in notifTypes {
+                var iter: io_iterator_t = 0
+                if IOServiceAddMatchingNotification(
+                    notifyPort,
+                    notif,
+                    IOServiceMatching(cls),
+                    callback,
+                    refcon,
+                    &iter
+                ) == KERN_SUCCESS {
+                    // Drain initial iterator to arm future notifications
+                    while case let entry = IOIteratorNext(iter), entry != 0 {
+                        IOObjectRelease(entry)
+                    }
+                    ioIterators.append(iter)
+                }
+            }
+        }
+    }
+    
+    nonisolated public static func sampleAll(fallbackSystemLoad: Double, includePorts: Bool) -> (BatteryTelemetry, [TypeCPortInfo]?) {
+        let batt = sampleHardware(fallbackSystemLoad: fallbackSystemLoad)
+        guard includePorts else { return (batt, nil) }
+        let ctx = ActiveChargerContext(
+            isPluggedIn: batt.isPluggedIn,
+            chargerWatts: batt.chargerInputWatts,
+            chargerVoltageVolts: batt.adapterVoltageVolts,
+            chargerCurrentAmps: batt.adapterCurrentAmps,
+            adapterName: batt.adapter.name,
+            adapterRatedWatts: batt.adapter.ratedWatts
+        )
+        let ports = TypeCPortService.samplePorts(chargerContext: ctx)
+        return (batt, ports)
     }
     
     // MARK: - Hardware Sampling (Thread-Safe & Non-Isolated)

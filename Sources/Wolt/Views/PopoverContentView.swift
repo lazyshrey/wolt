@@ -2,6 +2,7 @@ import SwiftUI
 
 enum PopoverPage {
     case home
+    case ports
     case health
     case settings
 }
@@ -36,6 +37,12 @@ public struct PopoverContentView: View {
                         insertion: .opacity.combined(with: .offset(x: -16)),
                         removal: .opacity.combined(with: .offset(x: -16))
                     ))
+            case .ports:
+                portsView()
+                    .transition(.asymmetric(
+                        insertion: .opacity.combined(with: .offset(x: 16)),
+                        removal: .opacity.combined(with: .offset(x: 16))
+                    ))
             case .health:
                 healthView(t: t)
                     .transition(.asymmetric(
@@ -57,12 +64,6 @@ public struct PopoverContentView: View {
         }
         .onDisappear {
             powerService.setWindowVisible(false)
-        }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
-                powerService.refresh()
-            }
         }
     }
     
@@ -197,6 +198,12 @@ public struct PopoverContentView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
+            
+            // SECTION 2B: TYPE-C PORTS LIST (Below Power & Power Source)
+            if !powerService.ports.isEmpty {
+                Divider().opacity(0.5)
+                typeCPortsHomeSection(ports: powerService.ports)
+            }
             
             // SECTION 3: POWER DISTRIBUTION (When Plugged In)
             if t.isPluggedIn {
@@ -378,12 +385,109 @@ public struct PopoverContentView: View {
     }
     
     // ─────────────────────────────────────────────────────────────────────────
-    // 2. DEDICATED HEALTH & DIAGNOSTICS PAGE
-    // (Milliampere drain, voltage, cycle count, capacity breakdown)
+    // HOME SECTION: TYPE-C PORTS SUMMARY & LIVE METER
     // ─────────────────────────────────────────────────────────────────────────
-    private func healthView(t: BatteryTelemetry) -> some View {
+    private func typeCPortsHomeSection(ports: [TypeCPortInfo]) -> some View {
+        let usbCPorts = ports.filter { $0.portType == .usbC }
+        let displayedPorts = usbCPorts.isEmpty ? ports : usbCPorts
+        let activeCount = displayedPorts.filter(\.isConnected).count
+        
+        return VStack(spacing: 6) {
+            Button {
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                    activePage = .ports
+                }
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "cable.connector")
+                        .font(.system(size: 11))
+                        .foregroundStyle(activeCount > 0 ? .blue : .secondary)
+                        .frame(width: 14)
+                    Text("Type-C Ports")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(activeCount > 0 ? "\(activeCount)/\(displayedPorts.count) Active" : "Idle")
+                        .font(.system(size: 10.5, weight: .medium, design: .rounded))
+                        .foregroundStyle(activeCount > 0 ? Color.blue : Color.secondary)
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            
+            VStack(spacing: 5) {
+                ForEach(displayedPorts) { port in
+                    Button {
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            activePage = .ports
+                        }
+                    } label: {
+                        HStack(alignment: .center, spacing: 6) {
+                            Circle()
+                                .fill(portColor(for: port))
+                                .frame(width: 5.5, height: 5.5)
+                            
+                            if port.isConnected {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    HStack(spacing: 4) {
+                                        Text(port.displayTitle)
+                                            .font(.system(size: 11, weight: .semibold))
+                                            .foregroundStyle(.primary)
+                                        if let device = port.deviceName, !device.isEmpty {
+                                            Text("· \(device)")
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                                .truncationMode(.tail)
+                                        }
+                                    }
+                                    Text(port.homeSummaryLabel)
+                                        .font(.system(size: 9.5, design: .rounded))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                }
+                                
+                                Spacer(minLength: 4)
+                                
+                                Text(port.power?.compactWattsLabel ?? "0.0W")
+                                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                                    .foregroundStyle(portPowerColor(port.power))
+                            } else {
+                                Text(port.displayTitle)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                if let maxGen = port.maxControllerGeneration {
+                                    Text(maxGen)
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(.tertiary)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.primary.opacity(0.05))
+                                        .clipShape(RoundedRectangle(cornerRadius: 3))
+                                }
+                                Spacer()
+                                Text("Idle")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(.tertiary)
+                            }
+                        }
+                        .padding(.leading, 22)
+                        .padding(.vertical, 1)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+    }
+    
+    private func pageHeader(title: String) -> some View {
         VStack(spacing: 0) {
-            // Header Bar with Back Button
             HStack {
                 Button {
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
@@ -402,7 +506,7 @@ public struct PopoverContentView: View {
                 
                 Spacer()
                 
-                Text("Battery Health")
+                Text(title)
                     .font(.system(size: 12.5, weight: .semibold))
                 
                 Spacer()
@@ -413,6 +517,237 @@ public struct PopoverContentView: View {
             .padding(.vertical, 12)
             
             Divider().opacity(0.5)
+        }
+    }
+    
+    // ─────────────────────────────────────────────────────────────────────────
+    // DEDICATED TYPE-C PORTS & POWER METER PAGE
+    // ─────────────────────────────────────────────────────────────────────────
+    private func portsView() -> some View {
+        let ports = powerService.ports
+        let activeCount = ports.filter(\.isConnected).count
+        let totalIn = ports.reduce(0.0) { $0 + ($1.power?.direction == .incoming ? $1.power!.watts : 0.0) }
+        let totalOut = ports.reduce(0.0) { $0 + ($1.power?.direction == .outgoing ? $1.power!.watts : 0.0) }
+        
+        return VStack(spacing: 0) {
+            pageHeader(title: "Type-C Ports")
+            
+            // Summary Bar
+            HStack {
+                Text("\(activeCount)/\(ports.count) Active")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                if totalIn > 0.05 || totalOut > 0.05 {
+                    HStack(spacing: 6) {
+                        if totalIn > 0.05 {
+                            Text(String(format: "%.1fW In", totalIn))
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.green)
+                        }
+                        if totalOut > 0.05 {
+                            Text(String(format: "%.1fW Out", totalOut))
+                                .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                                .foregroundStyle(.blue)
+                        }
+                    }
+                } else {
+                    Text("No active power")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 8)
+            
+            Divider().opacity(0.5)
+            
+            if ports.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "cable.connector.slash")
+                        .font(.system(size: 20))
+                        .foregroundStyle(.tertiary)
+                    Text("No ports detected")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+            } else {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        ForEach(Array(ports.enumerated()), id: \.element.id) { index, port in
+                            if index > 0 {
+                                Divider().opacity(0.5)
+                            }
+                            portDetailSection(port)
+                        }
+                    }
+                }
+                .frame(maxHeight: 380)
+            }
+        }
+    }
+    
+    private func portDetailSection(_ port: TypeCPortInfo) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            // Port Title & Protocol Pill
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(portColor(for: port))
+                    .frame(width: 6, height: 6)
+                
+                Text(port.fullDisplayTitle)
+                    .font(.system(size: 12, weight: .semibold))
+                
+                if let maxGen = port.maxControllerGeneration {
+                    Text(maxGen)
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.primary.opacity(0.06))
+                        .clipShape(Capsule())
+                }
+                
+                Spacer()
+                
+                Text(port.category.rawValue)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(portColor(for: port))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2.5)
+                    .background(portColor(for: port).opacity(0.12))
+                    .clipShape(Capsule())
+            }
+            
+            if port.isConnected {
+                VStack(spacing: 5) {
+                    if let device = port.deviceName, !device.isEmpty {
+                        HealthSpecRow(
+                            label: "Device",
+                            value: device
+                        )
+                    }
+                    
+                    if let gen = port.generationLabel, !gen.isEmpty {
+                        let genValue = port.speedLabel.map { "\($0.isEmpty ? gen : "\(gen) (\($0))")" } ?? gen
+                        HealthSpecRow(
+                            label: "Generation",
+                            value: genValue
+                        )
+                    }
+                    
+                    if let res = port.displayResolution {
+                        HealthSpecRow(label: "Display", value: res)
+                    }
+                    
+                    if let pwr = port.power {
+                        HealthSpecRow(
+                            label: pwr.direction == .incoming ? "Power In" : (pwr.direction == .outgoing ? "Power Out" : "Power"),
+                            value: String(format: "%@%.2f W", pwr.isEstimated ? "~" : "", pwr.watts),
+                            valueColor: portPowerColor(pwr)
+                        )
+                        
+                        if pwr.voltageVolts > 0.1 || pwr.currentAmps > 0.005 {
+                            HealthSpecRow(
+                                label: "Voltage / Current",
+                                value: String(format: "%.2f V · %.0f mA", pwr.voltageVolts, pwr.currentAmps * 1000.0)
+                            )
+                        }
+                        
+                        if let cw = pwr.contractWatts, let cv = pwr.contractVoltageVolts, let ca = pwr.contractCurrentAmps, cw > 0 {
+                            HealthSpecRow(
+                                label: "PD Contract",
+                                value: String(format: "%.0fV @ %.1fA (%.0fW)", cv, ca, cw)
+                            )
+                        }
+                    } else {
+                        HealthSpecRow(label: "Power Usage", value: "0.00 W", valueColor: .secondary)
+                    }
+                    
+                    if let cable = port.cableDescription {
+                        HealthSpecRow(label: "Cable", value: cable)
+                    }
+                    
+                    // Multiple attached USB devices behind a hub/dock
+                    if port.attachedDevices.count > 1 {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Connected USB Tree (\(port.attachedDevices.count))")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.tertiary)
+                                .padding(.top, 2)
+                            ForEach(port.attachedDevices) { dev in
+                                HStack {
+                                    Text(dev.productName)
+                                        .font(.system(size: 10))
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                    Text("\(dev.generationLabel) · \(dev.speedLabel)")
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                            }
+                        }
+                    }
+                    
+                    if port.liquidDetected || port.overcurrentCount > 0 || port.linkErrorCount > 0 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                            Text(portWarningSummary(port))
+                                .font(.system(size: 10))
+                                .foregroundStyle(.orange)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+            } else {
+                Text(port.maxControllerGeneration != nil ? "Idle • Supports \(port.maxControllerGeneration!) & USB-PD" : "Idle • No device connected")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 11)
+    }
+    
+    private func portColor(for port: TypeCPortInfo) -> Color {
+        switch port.category {
+        case .thunderbolt: return .blue
+        case .displayPort: return .orange
+        case .usb:         return .teal
+        case .charging:    return .green
+        case .idle:        return .secondary.opacity(0.45)
+        }
+    }
+    
+    private func portPowerColor(_ power: PortPowerMetrics?) -> Color {
+        guard let power = power, power.watts > 0.02 else { return .secondary }
+        switch power.direction {
+        case .incoming: return .green
+        case .outgoing: return .blue
+        case .none:     return .secondary
+        }
+    }
+    
+    private func portWarningSummary(_ port: TypeCPortInfo) -> String {
+        var parts: [String] = []
+        if port.liquidDetected { parts.append("Liquid detected") }
+        if port.overcurrentCount > 0 { parts.append("\(port.overcurrentCount) overcurrent") }
+        if port.linkErrorCount > 0 { parts.append("\(port.linkErrorCount) link errors") }
+        return parts.joined(separator: " · ")
+    }
+    
+    // ─────────────────────────────────────────────────────────────────────────
+    // 2. DEDICATED HEALTH & DIAGNOSTICS PAGE
+    // (Milliampere drain, voltage, cycle count, capacity breakdown)
+    // ─────────────────────────────────────────────────────────────────────────
+    private func healthView(t: BatteryTelemetry) -> some View {
+        VStack(spacing: 0) {
+            pageHeader(title: "Battery Health")
             
             // Capacity & Condition Overview
             VStack(spacing: 10) {
@@ -542,36 +877,7 @@ public struct PopoverContentView: View {
     // ─────────────────────────────────────────────────────────────────────────
     private func settingsView() -> some View {
         VStack(spacing: 0) {
-            // Header Bar with Back Button
-            HStack {
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                        activePage = .home
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "chevron.left")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text("Back")
-                            .font(.system(size: 12, weight: .medium))
-                    }
-                    .foregroundStyle(.primary)
-                }
-                .buttonStyle(.plain)
-                
-                Spacer()
-                
-                Text("Settings")
-                    .font(.system(size: 12.5, weight: .semibold))
-                
-                Spacer()
-                
-                Text("Back").font(.system(size: 12)).opacity(0)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            
-            Divider().opacity(0.5)
+            pageHeader(title: "Settings")
             
             // Settings Rows
             VStack(spacing: 12) {
@@ -658,7 +964,7 @@ public struct PopoverContentView: View {
                 }
                 .padding(.top, 4)
                 
-                Text("Wolt v1.1 • Apple Silicon")
+                Text("Wolt v1.2 • Apple Silicon")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.tertiary)
                     .padding(.top, 6)

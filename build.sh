@@ -50,7 +50,9 @@ cp Resources/Info.plist "$APP_DIR/Contents/Info.plist"
 
 SWIFT_SOURCES=(
     Sources/Wolt/Models/BatteryModel.swift
+    Sources/Wolt/Models/TypeCPortModel.swift
     Sources/Wolt/Models/AppSettings.swift
+    Sources/Wolt/Services/TypeCPortService.swift
     Sources/Wolt/Services/PowerService.swift
     Sources/Wolt/Services/StatusBarController.swift
     Sources/Wolt/Views/PopoverContentView.swift
