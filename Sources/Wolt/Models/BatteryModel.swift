@@ -45,6 +45,7 @@ public struct BatteryTelemetry: Equatable, Sendable {
     // Health & Cycles
     public let currentCapacityMah: Int
     public let maxCapacityMah: Int
+    public let nominalCapacityMah: Int
     public let designCapacityMah: Int
     public let healthPercentage: Double
     public let cycleCount: Int
@@ -76,6 +77,7 @@ public struct BatteryTelemetry: Equatable, Sendable {
         adapterCurrentAmps: 0.0,
         currentCapacityMah: 4629,
         maxCapacityMah: 4629,
+        nominalCapacityMah: 4629,
         designCapacityMah: 4629,
         healthPercentage: 100.0,
         cycleCount: 0,

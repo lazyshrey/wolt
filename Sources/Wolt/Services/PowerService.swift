@@ -36,9 +36,17 @@ public final class PowerService: ObservableObject {
     // State tracking for instant Mach CPU load deltas
     nonisolated(unsafe) private static var prevCPUTicks: (UInt32, UInt32, UInt32, UInt32)? = nil
     
+    // Thread-safe cache for macOS official Battery Health (System Settings / system_profiler parity)
+    nonisolated private static let healthCacheLock = NSLock()
+    nonisolated(unsafe) private static var cachedOfficialHealthPct: Double? = nil
+    nonisolated(unsafe) private static var cachedOfficialCondition: String? = nil
+    nonisolated(unsafe) private static var lastOfficialHealthFetch: Date = .distantPast
+    nonisolated(unsafe) private static var isFetchingOfficialHealth: Bool = false
+    
     public init() {
-        // Initial immediate sample (includes ports)
+        // Initial immediate sample (includes ports) and async official health fetch
         refresh()
+        refreshOfficialBatteryHealth(force: true)
         checkPasswordlessConfig()
         
         // Start in relaxed background mode (10s interval)
@@ -89,6 +97,7 @@ public final class PowerService: ObservableObject {
             // User opened window: Elevate power activity and switch to calm 2.0s refresh
             beginWindowActivity()
             refresh()
+            refreshOfficialBatteryHealth(force: false)
             startMonitoring(intervalSeconds: 2.0)
         } else {
             // User closed window: Release power assertions and drop to 10.0s background mode
@@ -234,6 +243,7 @@ public final class PowerService: ObservableObject {
     
     /// Asynchronously triggers a fresh sample immediately
     public func triggerImmediateRefresh() {
+        refreshOfficialBatteryHealth(force: true)
         let fallback = lastKnownSystemLoad
         telemetryQueue.async { [weak self] in
             let (sample, ports) = Self.sampleAll(fallbackSystemLoad: fallback, includePorts: true)
@@ -241,6 +251,92 @@ public final class PowerService: ObservableObject {
                 self?.applySample(sample, ports: ports)
             }
         }
+    }
+    
+    /// Lazily fetches Apple's official Battery Health ("Maximum Capacity %") from `system_profiler SPPowerDataType -json`
+    /// on a background queue, cached for 10 minutes so the 2s polling loop stays zero-overhead.
+    private func refreshOfficialBatteryHealth(force: Bool) {
+        let shouldFetch: Bool = {
+            Self.healthCacheLock.lock()
+            defer { Self.healthCacheLock.unlock() }
+            if Self.isFetchingOfficialHealth { return false }
+            if !force && Self.cachedOfficialHealthPct != nil && Date().timeIntervalSince(Self.lastOfficialHealthFetch) < 600 {
+                return false
+            }
+            Self.isFetchingOfficialHealth = true
+            return true
+        }()
+        
+        guard shouldFetch else { return }
+        
+        telemetryQueue.async { [weak self] in
+            let result = Self.readSystemProfilerBatteryHealth()
+            Self.healthCacheLock.lock()
+            if let pct = result.maxCapacityPct {
+                Self.cachedOfficialHealthPct = pct
+            }
+            if let cond = result.condition {
+                Self.cachedOfficialCondition = cond
+            }
+            Self.lastOfficialHealthFetch = Date()
+            Self.isFetchingOfficialHealth = false
+            Self.healthCacheLock.unlock()
+            
+            guard result.maxCapacityPct != nil || result.condition != nil else { return }
+            Task { @MainActor [weak self] in
+                self?.refresh()
+            }
+        }
+    }
+    
+    nonisolated private static func readSystemProfilerBatteryHealth() -> (maxCapacityPct: Double?, condition: String?) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        process.arguments = ["SPPowerDataType", "-json"]
+        let pipe = Pipe()
+        process.standardOutput = pipe
+        process.standardError = FileHandle.nullDevice
+        
+        do {
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            guard process.terminationStatus == 0,
+                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let items = root["SPPowerDataType"] as? [[String: Any]] else {
+                return (nil, nil)
+            }
+            
+            for item in items {
+                guard let healthInfo = item["sppower_battery_health_info"] as? [String: Any] else { continue }
+                var parsedPct: Double? = nil
+                if let maxCapStr = healthInfo["sppower_battery_health_maximum_capacity"] as? String {
+                    let digits = maxCapStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "%", with: "")
+                    if let val = Double(digits), val > 0, val <= 100 {
+                        parsedPct = val
+                    }
+                }
+                
+                var parsedCond: String? = nil
+                if let rawCond = healthInfo["sppower_battery_health"] as? String {
+                    switch rawCond.lowercased() {
+                    case "good", "normal":
+                        parsedCond = "Normal"
+                    case "fair":
+                        parsedCond = "Fair"
+                    case "poor", "check battery", "replace soon", "replace now", "service recommended":
+                        parsedCond = "Service Recommended"
+                    default:
+                        parsedCond = rawCond
+                    }
+                }
+                return (parsedPct, parsedCond)
+            }
+        } catch {
+            return (nil, nil)
+        }
+        return (nil, nil)
     }
     
     /// Synchronously samples telemetry and updates published state immediately on MainActor
@@ -450,6 +546,7 @@ public final class PowerService: ObservableObject {
         var isCharging: Bool = false
         var currentMah: Int = 0
         var maxMah: Int = 4629
+        var nominalMah: Int = 0
         var designMah: Int = 4629
         var cycleCount: Int = 0
         var designCycleCount: Int = 1000
@@ -511,8 +608,11 @@ public final class PowerService: ObservableObject {
                     if let val = bData["AppleRawCurrentCapacity"] as? Int ?? bData["RemainingCapacity"] as? Int {
                         currentMah = val
                     }
-                    if let val = bData["AppleRawMaxCapacity"] as? Int ?? bData["FullChargeCapacity"] as? Int ?? bData["NominalChargeCapacity"] as? Int {
+                    if let val = bData["AppleRawMaxCapacity"] as? Int ?? bData["FullChargeCapacity"] as? Int {
                         maxMah = val
+                    }
+                    if let val = bData["NominalChargeCapacity"] as? Int, val > 100 {
+                        nominalMah = val
                     }
                     if let val = bData["DesignCapacity"] as? Int, val > 0 {
                         designMah = val
@@ -530,9 +630,14 @@ public final class PowerService: ObservableObject {
                 if maxMah <= 100 {
                     if let val = dict["AppleRawMaxCapacity"] as? Int, val > 100 {
                         maxMah = val
+                    } else if nominalMah > 100 {
+                        maxMah = nominalMah
                     } else {
                         maxMah = designMah
                     }
+                }
+                if nominalMah <= 100 {
+                    nominalMah = maxMah
                 }
                 if let val = dict["DesignCapacity"] as? Int, val > 0 {
                     designMah = val
@@ -676,12 +781,28 @@ public final class PowerService: ObservableObject {
             }
         }
         
-        // Health Calculation
+        // Health Calculation:
+        // Prefer macOS official Maximum Capacity % (matches System Settings / system_profiler).
+        // Fall back to temperature-compensated NominalChargeCapacity / DesignCapacity (rounded),
+        // rather than volatile AppleRawMaxCapacity which dips with temperature & partial charges.
+        healthCacheLock.lock()
+        let officialPct = cachedOfficialHealthPct
+        let officialCond = cachedOfficialCondition
+        healthCacheLock.unlock()
+        
         let healthPct: Double
-        if designMah > 0 && maxMah > 0 {
-            healthPct = min(100.0, (Double(maxMah) / Double(designMah)) * 100.0)
+        if let officialPct = officialPct {
+            healthPct = officialPct
+        } else if designMah > 0 && nominalMah > 0 {
+            healthPct = min(100.0, ((Double(nominalMah) / Double(designMah)) * 100.0).rounded())
+        } else if designMah > 0 && maxMah > 0 {
+            healthPct = min(100.0, ((Double(maxMah) / Double(designMah)) * 100.0).rounded())
         } else {
             healthPct = 100.0
+        }
+        
+        if condition == "Normal", let officialCond = officialCond {
+            condition = officialCond
         }
         
         return BatteryTelemetry(
@@ -696,6 +817,7 @@ public final class PowerService: ObservableObject {
             adapterCurrentAmps: adapterCurrentAmps,
             currentCapacityMah: currentMah,
             maxCapacityMah: maxMah,
+            nominalCapacityMah: nominalMah,
             designCapacityMah: designMah,
             healthPercentage: healthPct,
             cycleCount: cycleCount,

@@ -340,7 +340,7 @@ public struct PopoverContentView: View {
                             .font(.system(size: 12))
                             .foregroundStyle(.primary)
                         Spacer()
-                        Text("\(Int(t.healthPercentage))%")
+                        Text("\(Int(t.healthPercentage.rounded()))%")
                             .font(.system(size: 11.5, weight: .medium, design: .rounded))
                             .foregroundStyle(.secondary)
                         Image(systemName: "chevron.right")
@@ -390,9 +390,9 @@ public struct PopoverContentView: View {
     private func typeCPortsHomeSection(ports: [TypeCPortInfo]) -> some View {
         let usbCPorts = ports.filter { $0.portType == .usbC }
         let displayedPorts = usbCPorts.isEmpty ? ports : usbCPorts
-        let activeCount = displayedPorts.filter(\.isConnected).count
+        let activePorts = displayedPorts.filter(\.isConnected)
         
-        return VStack(spacing: 6) {
+        return VStack(spacing: activePorts.isEmpty ? 0 : 6) {
             Button {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
                     activePage = .ports
@@ -401,15 +401,15 @@ public struct PopoverContentView: View {
                 HStack(spacing: 8) {
                     Image(systemName: "cable.connector")
                         .font(.system(size: 11))
-                        .foregroundStyle(activeCount > 0 ? .blue : .secondary)
+                        .foregroundStyle(!activePorts.isEmpty ? .blue : .secondary)
                         .frame(width: 14)
                     Text("Type-C Ports")
                         .font(.system(size: 12))
                         .foregroundStyle(.primary)
                     Spacer()
-                    Text(activeCount > 0 ? "\(activeCount)/\(displayedPorts.count) Active" : "Idle")
+                    Text(activePorts.isEmpty ? "All Idle" : "\(activePorts.count)/\(displayedPorts.count) Active")
                         .font(.system(size: 10.5, weight: .medium, design: .rounded))
-                        .foregroundStyle(activeCount > 0 ? Color.blue : Color.secondary)
+                        .foregroundStyle(!activePorts.isEmpty ? Color.blue : Color.secondary)
                     Image(systemName: "chevron.right")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
@@ -418,19 +418,19 @@ public struct PopoverContentView: View {
             }
             .buttonStyle(.plain)
             
-            VStack(spacing: 5) {
-                ForEach(displayedPorts) { port in
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
-                            activePage = .ports
-                        }
-                    } label: {
-                        HStack(alignment: .center, spacing: 6) {
-                            Circle()
-                                .fill(portColor(for: port))
-                                .frame(width: 5.5, height: 5.5)
-                            
-                            if port.isConnected {
+            if !activePorts.isEmpty {
+                VStack(spacing: 5) {
+                    ForEach(activePorts) { port in
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                                activePage = .ports
+                            }
+                        } label: {
+                            HStack(alignment: .center, spacing: 6) {
+                                Circle()
+                                    .fill(portColor(for: port))
+                                    .frame(width: 5.5, height: 5.5)
+                                
                                 VStack(alignment: .leading, spacing: 1) {
                                     HStack(spacing: 4) {
                                         Text(port.displayTitle)
@@ -455,35 +455,18 @@ public struct PopoverContentView: View {
                                 Text(port.power?.compactWattsLabel ?? "0.0W")
                                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                                     .foregroundStyle(portPowerColor(port.power))
-                            } else {
-                                Text(port.displayTitle)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                if let maxGen = port.maxControllerGeneration {
-                                    Text(maxGen)
-                                        .font(.system(size: 9, weight: .medium))
-                                        .foregroundStyle(.tertiary)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(Color.primary.opacity(0.05))
-                                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                                }
-                                Spacer()
-                                Text("Idle")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(.tertiary)
                             }
+                            .padding(.leading, 22)
+                            .padding(.vertical, 1)
+                            .contentShape(Rectangle())
                         }
-                        .padding(.leading, 22)
-                        .padding(.vertical, 1)
-                        .contentShape(Rectangle())
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
         }
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, activePorts.isEmpty ? 8 : 10)
     }
     
     private func pageHeader(title: String) -> some View {
@@ -766,7 +749,7 @@ public struct PopoverContentView: View {
                             .frame(width: 44, height: 44)
                             .rotationEffect(.degrees(-90))
                         
-                        Text("\(Int(t.healthPercentage))%")
+                        Text("\(Int(t.healthPercentage.rounded()))%")
                             .font(.system(size: 11.5, weight: .bold, design: .rounded))
                     }
                     
@@ -857,6 +840,13 @@ public struct PopoverContentView: View {
                     HealthSpecRow(
                         label: "Full Charge Capacity",
                         value: "\(t.maxCapacityMah.formatted()) mAh"
+                    )
+                    
+                    Divider().opacity(0.3)
+                    
+                    HealthSpecRow(
+                        label: "Nominal Capacity",
+                        value: "\(t.nominalCapacityMah.formatted()) mAh"
                     )
                     
                     Divider().opacity(0.3)
@@ -964,7 +954,7 @@ public struct PopoverContentView: View {
                 }
                 .padding(.top, 4)
                 
-                Text("Wolt v1.2 • Apple Silicon")
+                Text("Wolt v1.2.1 • Apple Silicon")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.tertiary)
                     .padding(.top, 6)
